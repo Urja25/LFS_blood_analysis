@@ -1,0 +1,128 @@
+#!/bin/bash
+# =============================================================================
+# Mutect2 somatic SNV/indel calling — tumour-only mode
+# -----------------------------------------------------------------------------
+#
+# Runs GATK Mutect2 in tumour-only mode, one chromosome per array-job index,
+# using a panel of normals. Designed to run as an LSF array job (chromosomes
+# 1-24, where 23 = X and 24 = Y), driven by a submit wrapper.
+#
+# Usage:
+#   bsub ... "mutect2_tumorOnly_array.sh <sampleid> <samples.tsv>"
+#
+# samples.tsv columns (tab-separated, optional header):
+#   1:sampleid  2:sex  3:age  4:tumour_bam  5:ref_bam  6:depth
+# Keep the real samples.tsv out of version control (see samples.tsv.example).
+# =============================================================================
+
+set -euo pipefail
+
+module load GATK/4.6.1.0-Temurin-21.0.3_9
+module load SAMtools/1.20-GCC-14.1.0
+
+########################
+# CONFIG
+########################
+# Paths default to placeholders; override via environment or a submit wrapper.
+OUT_BASE="${OUT_BASE:-/path/to/output/allSamples_tumorOnly}"
+PON="${PON:-/path/to/somatic-b37-Mutect2-WGS-panel-b37.vcf}"
+REF_DIR="${REF_DIR:-/path/to/hg19/Single_chromosomes}"   # per-chromosome <chr>.fa
+
+########################
+# INPUTS
+########################
+sampleid="${1:-}"
+TSV="${2:-}"
+if [[ -z "$sampleid" || -z "$TSV" ]]; then
+  echo "Usage: $0 <sampleid> <samples.tsv>" >&2
+  exit 1
+fi
+
+if [[ ! -f "$TSV" ]]; then
+  echo "ERROR: TSV file not found: $TSV" >&2
+  exit 1
+fi
+
+if [[ ! -f "$PON" ]]; then
+  echo "ERROR: panel of normals not found: $PON" >&2
+  exit 1
+fi
+
+# find TSV row (skip a header if present)
+row=$(
+  awk -v s="$sampleid" 'BEGIN{FS=OFS="\t"}
+    NR==1 && tolower($1) ~ /sample/ {next}
+    $1==s {print; exit}
+  ' "$TSV"
+)
+
+if [[ -z "$row" ]]; then
+  echo "ERROR: sampleid $sampleid not found in $TSV" >&2
+  exit 1
+fi
+
+# Columns: 1:sampleid 2:sex 3:age 4:tumour_bam 5:ref_bam 6:depth
+tumor_bam=$(echo "$row" | awk 'BEGIN{FS="\t"} {print $4}')
+
+if [[ -z "$tumor_bam" ]]; then
+  echo "ERROR: could not parse tumor_bam (4th column) from TSV row:" >&2
+  echo "$row" >&2
+  exit 1
+fi
+
+if [[ ! -f "$tumor_bam" ]]; then
+  echo "ERROR: tumor BAM not found on disk: $tumor_bam" >&2
+  exit 1
+fi
+
+########################
+# OUTPUT + TEMP DIRS
+########################
+output_path="${OUT_BASE}/${sampleid}"
+mkdir -p "$output_path"
+
+jobtag="${LSB_JOBID:-manual}_idx${LSB_JOBINDEX:-NA}"
+TMPDIR="$output_path/tmp/${jobtag}"
+mkdir -p "$TMPDIR"
+export TMPDIR
+export USE_JDK_DEFLATER=true
+export USE_JDK_INFLATER=true
+
+########################
+# CHROM INDEX
+########################
+chromosome="${LSB_JOBINDEX:-}"
+if [[ -z "$chromosome" ]]; then
+  echo "ERROR: LSB_JOBINDEX not set (this script must run as an array job)" >&2
+  exit 1
+fi
+
+if [[ "$chromosome" == "23" ]]; then chromosome="X"; fi
+if [[ "$chromosome" == "24" ]]; then chromosome="Y"; fi
+
+refData="${REF_DIR}/${chromosome}.fa"
+if [[ ! -f "$refData" ]]; then
+  echo "ERROR: reference fasta not found: $refData" >&2
+  exit 1
+fi
+
+########################
+# RUN MUTECT2 (tumor-only mode)
+########################
+JAVA_TMP="$TMPDIR"
+
+gatk --java-options "-Djava.io.tmpdir=$JAVA_TMP \
+  -Dsamjdk.use_async_io_read_samtools=false \
+  -Dsamjdk.use_async_io_write_samtools=true \
+  -Dsamjdk.use_async_io_write_tribble=false \
+  -Dsamjdk.compression_level=2" \
+  Mutect2 \
+  --tmp-dir "$JAVA_TMP" \
+  -R "$refData" \
+  -L "$chromosome" \
+  -I "$tumor_bam" \
+  -A ReadPosRankSumTest -A FisherStrand -A RMSMappingQuality \
+  -A MappingQualityRankSumTest -A StrandOddsRatio -A Coverage \
+  --f1r2-tar-gz "$output_path/${chromosome}-f1r2.tar.gz" \
+  --panel-of-normals "$PON" \
+  -O "$output_path/${chromosome}.mu2.vcf"

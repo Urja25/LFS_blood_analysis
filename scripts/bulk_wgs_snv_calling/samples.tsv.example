@@ -1,0 +1,3 @@
+sampleid	sex	age	tumour_bam	depth
+SAMPLE01	F	40	/path/to/SAMPLE01.tumour.bam	30
+SAMPLE02	M	55	/path/to/SAMPLE02.tumour.bam	30
